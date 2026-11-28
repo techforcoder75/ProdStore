@@ -77,22 +77,29 @@ Stateless authentication is achieved using short-lived **Access Tokens (JWT)** p
 
 ### Backend Configuration (`Program.cs`)
 ```csharp
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
+var jwtSettings = builder.Configuration.GetSection("Jwt");
+var key = Encoding.UTF8.GetBytes(jwtSettings["Key"]!);
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+})
+.AddJwtBearer(options =>
+{
+    options.TokenValidationParameters = new TokenValidationParameters
     {
-        options.TokenValidationParameters = new TokenValidationParameters
-        {
-            ValidateIssuer = true,
-            ValidateAudience = true,
-            ValidateLifetime = true,
-            ValidateIssuerSigningKey = true,
-            ClockSkew = TimeSpan.Zero, // Eliminates default 5-min expiration buffer
-            ValidIssuer = builder.Configuration["Jwt:Issuer"],
-            ValidAudience = builder.Configuration["Jwt:Audience"],
-            IssuerSigningKey = new SymmetricSecurityKey(
-                Encoding.UTF8.GetBytes(builder.Configuration["Jwt:SecretKey"]!))
-        };
-    });
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = jwtSettings["Issuer"],
+        ValidAudience = jwtSettings["Audience"],
+        IssuerSigningKey = new SymmetricSecurityKey(key),
+        ClockSkew = TimeSpan.Zero
+    };
+});
+builder.Services.AddAuthorization();
 ```
 
 ---
@@ -108,23 +115,75 @@ On the Angular side, token attachment and silent refreshing are automated using 
 
 ### Angular Interceptor Snippet
 ```typescript
-export const authInterceptor: HttpInterceptorFn = (req, next) => {
-  const authService = inject(AuthService);
-  const token = authService.getAccessToken();
+import { HttpErrorResponse, HttpEvent, HttpHandlerFn, HttpInterceptorFn, HttpRequest } from '@angular/common/http';
+import { inject } from '@angular/core';
+import { UserService } from '../services/user.service';
+import { BehaviorSubject, catchError, filter, Observable, switchMap, take, throwError } from 'rxjs';
+import { UserDetails } from '../models/user.model';
 
-  const authReq = token 
-    ? req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }) 
-    : req;
+let isRefreshing = false;
+const refreshTokenSubject = new BehaviorSubject<string | null>(null);
+export const authInterceptor: HttpInterceptorFn = 
+  (req: HttpRequest<any>,  next: HttpHandlerFn) => 
+{
 
-  return next(authReq).pipe(
-    catchError((error: HttpErrorResponse) => {
-      if (error.status === 401 && !req.url.includes('/auth/refresh')) {
-        return authService.handle401Error(authReq, next);
-      }
-      return throwError(() => error);
-    })
-  );
+    if (req.url.includes('/users/login') || 
+        req.url.includes('/users/refreshtoken')) {
+        return next(req);
+    }
+
+    const userService = inject(UserService);
+    const token = userService.getToken();
+    const authReq = token? addTokenHeader(req, token): req;
+
+    return next(authReq).pipe(
+      catchError((error: HttpErrorResponse) => {
+          if (error.status === 401 && !isRefreshing) {
+             return handle401Error(req, next, userService);
+          }
+          return throwError(() => error);
+      })
+    ) as Observable<HttpEvent<any>>;
 };
+
+
+function addTokenHeader(req: HttpRequest<any>, token: string | null): HttpRequest<any>
+{   
+  return req.clone({
+      setHeaders: { Authorization: `Bearer ${token}` }
+  });
+}
+
+function handle401Error(req: HttpRequest<any>,
+  next: HttpHandlerFn, userService: UserService) {
+  if (!isRefreshing){
+      isRefreshing = true;
+      refreshTokenSubject.next(null);
+      return userService.refreshToken().pipe(
+          switchMap((response: UserDetails) => {
+              isRefreshing = false;
+              const newToken = response?.accessToken;
+              refreshTokenSubject.next(newToken);
+              return next(addTokenHeader(req, newToken));
+          }),
+          catchError((error) => {
+              isRefreshing = false;
+              refreshTokenSubject.next(null);
+              userService.logout(); 
+              return throwError(() => error);
+          })
+      )
+  } else {
+      return refreshTokenSubject.pipe(
+          filter((token: string | null) => token !== null),
+          take(1),
+          switchMap((token: string | null) => 
+              next(addTokenHeader(req, token)))
+      );
+  }
+}
+
+
 ```
 
 ---
@@ -135,36 +194,52 @@ Instead of cluttering controllers with repetitive `try-catch` blocks, unhandled 
 
 ### Implementation (`GlobalExceptionHandler.cs`)
 ```csharp
-public class GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger) : IExceptionHandler
-{
-    public async ValueTask<bool> TryHandleAsync(
-        HttpContext httpContext, 
-        Exception exception, 
-        CancellationToken cancellationToken)
+    public class GlobalExceptionHandler: IExceptionHandler
     {
-        logger.LogError(exception, "Unhandled exception occurred: {Message}", exception.Message);
-
-        var (statusCode, title) = exception switch
+        private readonly ILogger<GlobalExceptionHandler> _logger;
+        public GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger)
         {
-            NotFoundException => (StatusCodes.Status404NotFound, "Resource Not Found"),
-            ValidationException => (StatusCodes.Status400BadRequest, "Validation Error"),
-            UnauthorizedAccessException => (StatusCodes.Status401Unauthorized, "Unauthorized"),
-            _ => (StatusCodes.Status500InternalServerError, "Internal Server Error")
-        };
+            _logger = logger;
+        }
 
-        var problemDetails = new ProblemDetails
+        public async ValueTask<bool> TryHandleAsync(
+            HttpContext httpContext, 
+            Exception exception, 
+            CancellationToken cancellationToken)
         {
-            Status = statusCode,
-            Title = title,
-            Detail = exception.Message,
-            Instance = httpContext.Request.Path
-        };
+            _logger.LogError(exception,
+                "An unhandled exception occurred: {Message}",
+                exception.Message);
 
-        httpContext.Response.StatusCode = statusCode;
-        await httpContext.Response.WriteAsJsonAsync(problemDetails, cancellationToken);
-        return true;
+            int errorStatusCode = exception switch
+            {
+                ArgumentException or 
+                ValidationException => StatusCodes.Status400BadRequest,
+                UnauthorizedAccessException => StatusCodes.Status401Unauthorized,
+                KeyNotFoundException => StatusCodes.Status404NotFound,
+                NotImplementedException => StatusCodes.Status501NotImplemented,
+                _ => StatusCodes.Status500InternalServerError
+            };
+
+            // Define standard ProblemDetails response
+            var problemDetails = new ProblemDetails
+            {
+                Status = errorStatusCode,
+                Title = "An error occurred while processing your request.",
+                Type = exception.GetType().Name,
+                Detail = exception.Message,
+                Instance = httpContext.Request.Path
+            };
+
+            httpContext.Response.StatusCode = problemDetails.Status.Value;
+            httpContext.Response.ContentType = "application/json";
+
+            await httpContext.Response.WriteAsJsonAsync(problemDetails, cancellationToken);
+
+            // Return true to signal that the exception has been handled
+            return true;
+        }
     }
-}
 ```
 *Registered in `Program.cs` via `builder.Services.AddExceptionHandler<GlobalExceptionHandler>();` and `app.UseExceptionHandler();`.*
 
@@ -183,31 +258,72 @@ To reduce database load and sub-millisecond response times for frequently read d
 
 ### Service Implementation Example
 ```csharp
-public async Task<IEnumerable<ProductDto>> GetAllProductsAsync()
-{
-    const string cacheKey = "products:all";
-    
-    // 1. Check Redis Cache
-    var cachedData = await _cache.GetStringAsync(cacheKey);
-    if (!string.IsNullOrEmpty(cachedData))
+
+    public interface ICacheService
     {
-        return JsonSerializer.Deserialize<IEnumerable<ProductDto>>(cachedData)!;
+        Task<T?> GetAsync<T>(string key);
+        Task SetAsycn<T>(string key, T value, TimeSpan? expiration = null);
+        Task RemoveAsync(string key);
     }
-
-    // 2. Fetch from Database on Cache Miss
-    var products = await _repository.GetAllAsync();
-
-    // 3. Populate Redis Cache with 10-minute expiration
-    var cacheOptions = new DistributedCacheEntryOptions
+    public class CacheService : ICacheService
     {
-        AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(10),
-        SlidingExpiration = TimeSpan.FromMinutes(2)
-    };
-    
-    await _cache.SetStringAsync(cacheKey, JsonSerializer.Serialize(products), cacheOptions);
+        private readonly IDistributedCache _cache;
+        public CacheService(IDistributedCache cache)
+        {
+            _cache = cache;
+        }
 
-    return products;
-}
+        public async Task<T?> GetAsync<T>(string key)
+        {
+            try
+            {
+                var cachedData = await _cache.GetStringAsync(key);
+                if (string.IsNullOrEmpty(cachedData))
+                    return default;
+
+                return JsonSerializer.Deserialize<T>(cachedData);
+            }
+            catch(Exception ex)
+            {
+                Console.WriteLine("This error should be saved into DB");
+                return default;
+            }
+        }
+        public async Task SetAsycn<T>(
+            string key,
+            T value,
+            TimeSpan? expiration = null)
+        {
+            try
+            {
+                var options = new DistributedCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow =
+                        expiration ?? TimeSpan.FromMinutes(5)
+                };
+
+                var serializedData = JsonSerializer.Serialize(value);
+                await _cache.SetStringAsync(key, serializedData, options);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("This error should be saved into DB");
+            }
+        }
+
+        public async Task RemoveAsync(string key)
+        {
+            try
+            {
+                await _cache.RemoveAsync(key);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("This error should be saved into DB");
+            }
+        }
+
+    }
 ```
 
 ---
